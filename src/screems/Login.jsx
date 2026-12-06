@@ -7,6 +7,7 @@ const Login = () => {
   const navigate = useNavigate();
   const { setUser } = useContext(UserContext);
   const [email, setEmail] = useState('');
+  const hasInvite = Boolean(localStorage.getItem('pendingInvite'));
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -85,6 +86,11 @@ const Login = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="glass-panel rounded-[30px] p-7 sm:p-8">
+              {hasInvite ? (
+                <div className="mb-5 rounded-2xl bg-[var(--accent-soft)] px-4 py-3 text-sm text-[var(--accent-strong)]">
+                  <i className="ri-mail-open-line mr-1" />Sign in to join the room you were invited to.
+                </div>
+              ) : null}
               <div className="space-y-5">
                 <label className="block">
                   <span className="mb-2 block text-sm font-medium text-[var(--text-strong)]">Email</span>

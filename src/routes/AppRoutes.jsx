@@ -1,9 +1,10 @@
 import React, { useContext } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-dom';
 import Home from '../screems/Home';
 import Login from '../screems/Login';
 import Project from '../screems/Project';
 import Register from '../screems/Register';
+import JoinInvite from '../screems/JoinInvite';
 import UserContext from '../context/user.context.jsx';
 
 const FullScreenLoader = () => (
@@ -38,6 +39,21 @@ const GuestRoute = ({ children }) => {
   return user ? <Navigate to="/" replace /> : children;
 };
 
+// Invite links work before sign-in: remember the code, then continue after login/register.
+const JoinRoute = () => {
+  const { code } = useParams();
+  const { user, isAuthLoading } = useContext(UserContext);
+
+  if (isAuthLoading) {
+    return <FullScreenLoader />;
+  }
+  if (!user) {
+    localStorage.setItem('pendingInvite', code);
+    return <Navigate to="/register" replace />;
+  }
+  return <JoinInvite />;
+};
+
 const AppRoutes = () => (
   <BrowserRouter>
     <Routes>
@@ -57,6 +73,7 @@ const AppRoutes = () => (
           </ProtectedRoute>
         )}
       />
+      <Route path="/join/:code" element={<JoinRoute />} />
       <Route
         path="/login"
         element={(

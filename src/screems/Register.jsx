@@ -6,7 +6,9 @@ import UserContext from '../context/user.context.jsx';
 const Register = () => {
   const navigate = useNavigate();
   const { setUser } = useContext(UserContext);
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const hasInvite = Boolean(localStorage.getItem('pendingInvite'));
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -27,7 +29,7 @@ const Register = () => {
 
     try {
       setLoading(true);
-      const response = await axios.post('/users/register', { email, password });
+      const response = await axios.post('/users/register', { name: name.trim(), email, password });
       localStorage.setItem('token', response.data.token);
       setUser(response.data.user);
       navigate('/');
@@ -54,7 +56,28 @@ const Register = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="glass-panel rounded-[30px] p-7 sm:p-8">
+              {hasInvite ? (
+                <div className="mb-5 rounded-2xl bg-[var(--accent-soft)] px-4 py-3 text-sm text-[var(--accent-strong)]">
+                  <i className="ri-mail-open-line mr-1" />Create an account to join the room you were invited to.
+                </div>
+              ) : null}
               <div className="space-y-5">
+                <label className="block">
+                  <span className="mb-2 block text-sm font-medium text-[var(--text-strong)]">Your name <span className="font-normal text-[var(--text-muted)]">(shown to teammates)</span></span>
+                  <div className="field-shell rounded-2xl px-4 py-3">
+                    <input
+                      type="text"
+                      value={name}
+                      maxLength={60}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Priya Sharma"
+                      autoComplete="name"
+                      className="w-full border-none bg-transparent outline-none"
+                      disabled={loading}
+                    />
+                  </div>
+                </label>
+
                 <label className="block">
                   <span className="mb-2 block text-sm font-medium text-[var(--text-strong)]">Email</span>
                   <div className="field-shell rounded-2xl px-4 py-3">

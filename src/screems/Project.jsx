@@ -1,720 +1,500 @@
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
 import axios from '../config/axios.js';
-import { initializeSocket, receiveMessage, sendMessage } from '../config/socket.js';
+import { initializeSocket } from '../config/socket.js';
 import UserContext from '../context/user.context.jsx';
+import ChatPanel from '../components/room/ChatPanel.jsx';
+import MembersPanel from '../components/room/MembersPanel.jsx';
+import TasksPanel from '../components/room/TasksPanel.jsx';
+import DocumentsPanel from '../components/room/DocumentsPanel.jsx';
+import PinnedPanel from '../components/room/PinnedPanel.jsx';
+import {
+  AddMembersModal, CatchUpModal, ExtractTasksModal, InviteModal, MessageTaskModal, SearchModal, SettingsModal,
+} from '../components/room/RoomModals.jsx';
+import { Avatar, Button, RoleBadge, Spinner } from '../components/ui.jsx';
+import { apiError, displayName } from '../lib/format.js';
 
-const formatTime = (value) => {
-  if (!value) {
-    return 'Now';
-  }
+const PAGE = 50;
 
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return 'Now';
-  }
-
-  return date.toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-};
-
-const ACCEPTED_TYPES = '.pdf,.docx,.txt,.md,.csv,.json';
-
-const formatSize = (bytes = 0) => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-};
-
-const fileIcon = (name = '') => {
-  const ext = name.split('.').pop()?.toLowerCase();
-  if (ext === 'pdf') return 'ri-file-pdf-2-line';
-  if (ext === 'docx') return 'ri-file-word-2-line';
-  if (ext === 'csv') return 'ri-file-excel-2-line';
-  return 'ri-file-text-line';
+const upsertBy = (list, item, key = '_id') => {
+  const i = list.findIndex((x) => x[key] === item[key]);
+  if (i === -1) return [...list, item];
+  const next = list.slice();
+  next[i] = item;
+  return next;
 };
 
 const Project = () => {
-  const navigate = useNavigate();
-  const location = useLocation();
   const { projectId } = useParams();
+  const navigate = useNavigate();
   const { user, setUser } = useContext(UserContext);
-  const [projectData, setProjectData] = useState(location.state?.project || null);
+
+  const [project, setProject] = useState(null);
+  const [loadError, setLoadError] = useState('');
   const [messages, setMessages] = useState([]);
-  const [input, setInput] = useState('');
-  const [memberSearch, setMemberSearch] = useState('');
-  const [showAddUsers, setShowAddUsers] = useState(false);
-  const [selectedUsers, setSelectedUsers] = useState([]);
-  const [allUsers, setAllUsers] = useState([]);
-  const [isProjectLoading, setIsProjectLoading] = useState(true);
-  const [isUsersLoading, setIsUsersLoading] = useState(true);
-  const [isSubmittingUsers, setIsSubmittingUsers] = useState(false);
-  const [removingUserId, setRemovingUserId] = useState(null);
-  const [error, setError] = useState('');
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [documents, setDocuments] = useState([]);
-  const [isUploading, setIsUploading] = useState(false);
-  const [deletingDocId, setDeletingDocId] = useState(null);
-  const [docError, setDocError] = useState('');
-  const searchTimeoutRef = useRef(null);
-  const messagesEndRef = useRef(null);
-  const fileInputRef = useRef(null);
+  const [tasks, setTasks] = useState([]);
+  const [pinned, setPinned] = useState([]);
+  const [online, setOnline] = useState(new Set());
+  const [typing, setTyping] = useState({});
+  const [aiThinking, setAiThinking] = useState(false);
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [connected, setConnected] = useState(true);
+  const [tab, setTab] = useState('members');
+  const [panelOpen, setPanelOpen] = useState(false); // sidebar on small screens
+  const [modal, setModal] = useState(null); // { type, data }
+  const [highlightId, setHighlightId] = useState(null);
+  const [toast, setToast] = useState('');
 
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  const socketRef = useRef(null);
+  const composerRef = useRef(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
-  useEffect(() => {
-    const loadProject = async () => {
-      try {
-        setIsProjectLoading(true);
-        const res = await axios.get(`/projects/get-project/${projectId}`);
-        setProjectData(res.data.project);
-      } catch (err) {
-        console.error('Error fetching project:', err);
-        if (err.response?.status === 401) {
-          localStorage.removeItem('token');
-          setUser(null);
-          navigate('/login');
-          return;
-        }
+  const notify = useCallback((text) => {
+    setToast(text);
+    setTimeout(() => setToast(''), 3200);
+  }, []);
 
-        setError(err.response?.data?.error || 'Unable to load this project.');
-      } finally {
-        setIsProjectLoading(false);
-      }
-    };
+  const leaveRoom = useCallback((text) => {
+    navigate('/', { replace: true, state: { notice: text } });
+  }, [navigate]);
 
-    if (projectId) {
-      loadProject();
-    }
-  }, [navigate, projectId, setUser]);
+  // ---------------------------------------------------------------- loading
 
-  // Load chat messages from database
-  useEffect(() => {
-    const loadChatMessages = async () => {
-      if (!projectId) return;
-      
-      try {
-        const res = await axios.get(`/chat/${projectId}`, {
-          params: { limit: 50 }
-        });
-        setMessages(res.data.messages || []);
-      } catch (err) {
-        console.error('Error loading chat messages:', err);
-        // Don't show error for chat loading failures
-      }
-    };
-
-    loadChatMessages();
-  }, [projectId]);
-
-  const loadDocuments = useCallback(async () => {
-    if (!projectId) return;
+  const loadProject = useCallback(async () => {
     try {
-      const res = await axios.get(`/documents/${projectId}`);
-      setDocuments(res.data.documents || []);
+      const res = await axios.get(`/projects/get-project/${projectId}`);
+      setProject(res.data.project);
+      setLoadError('');
     } catch (err) {
-      console.error('Error loading documents:', err);
+      if (err.response?.status === 401) {
+        localStorage.removeItem('token');
+        setUser(null);
+        navigate('/login');
+        return;
+      }
+      setLoadError(apiError(err, 'Could not open this room'));
     }
+  }, [projectId, navigate, setUser]);
+
+  const loadMessages = useCallback(async () => {
+    const res = await axios.get(`/chat/${projectId}`, { params: { limit: PAGE } });
+    setMessages(res.data.messages || []);
+    setHasMore(Boolean(res.data.hasMore));
+  }, [projectId]);
+
+  const loadPinned = useCallback(async () => {
+    const res = await axios.get(`/chat/${projectId}/pinned`);
+    setPinned(res.data.messages || []);
   }, [projectId]);
 
   useEffect(() => {
-    loadDocuments();
-  }, [loadDocuments]);
+    setProject(null);
+    setMessages([]);
+    loadProject();
+    loadMessages().catch(() => {});
+    loadPinned().catch(() => {});
+    axios.get(`/documents/${projectId}`).then((r) => setDocuments(r.data.documents || [])).catch(() => {});
+    axios.get(`/tasks/${projectId}`).then((r) => setTasks(r.data.tasks || [])).catch(() => {});
+    axios.get(`/ai/${projectId}/status`).then((r) => setAiEnabled(Boolean(r.data.enabled))).catch(() => setAiEnabled(false));
+  }, [projectId, loadProject, loadMessages, loadPinned]);
+
+  const loadOlder = useCallback(async () => {
+    if (loadingOlder || !hasMore) return;
+    setLoadingOlder(true);
+    try {
+      const skip = messagesRef.current.filter((m) => !m.pending && !m.ephemeral).length;
+      const res = await axios.get(`/chat/${projectId}`, { params: { limit: PAGE, skip } });
+      setMessages((prev) => [...(res.data.messages || []).filter((m) => !prev.some((p) => p._id === m._id)), ...prev]);
+      setHasMore(Boolean(res.data.hasMore));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [projectId, hasMore, loadingOlder]);
+
+  // ---------------------------------------------------------------- realtime
 
   useEffect(() => {
-    if (!projectId || !user) {
-      return undefined;
-    }
-
+    if (!user) return undefined;
     const socket = initializeSocket(projectId);
-    const removeListener = receiveMessage('project-message', (data) => {
-      setMessages((prev) => [...prev, data]);
+    socketRef.current = socket;
+    let wasConnected = false;
+
+    socket.on('connect', () => {
+      setConnected(true);
+      if (wasConnected) { loadMessages().catch(() => {}); loadProject(); } // catch up after a reconnect
+      wasConnected = true;
     });
-    // Another member uploaded or removed a file
-    const removeDocListener = receiveMessage('documents-updated', () => {
-      loadDocuments();
+    socket.on('disconnect', () => setConnected(false));
+    socket.on('connect_error', (err) => {
+      setConnected(false);
+      if (/Project not found/.test(err.message)) leaveRoom('You no longer have access to that room.');
     });
 
-    return () => {
-      removeListener();
-      removeDocListener();
-      socket.disconnect();
-    };
-  }, [projectId, user, loadDocuments]);
-
-  // Search for users when member search input changes
-  useEffect(() => {
-    if (!memberSearch.trim()) {
-      setAllUsers([]);
-      setIsUsersLoading(false);
-      return;
-    }
-
-    // Clear the existing timeout
-    if (searchTimeoutRef.current) {
-      clearTimeout(searchTimeoutRef.current);
-    }
-
-    setIsUsersLoading(true);
-
-    // Set a new timeout to debounce the search
-    searchTimeoutRef.current = setTimeout(async () => {
-      try {
-        const res = await axios.get('/users/search/query', {
-          params: {
-            query: memberSearch,
-            limit: 20
+    socket.on('project-message', (msg) => {
+      setMessages((prev) => {
+        if (msg.clientId) {
+          const i = prev.findIndex((m) => m._id === msg.clientId);
+          if (i !== -1) {
+            const next = prev.slice();
+            next[i] = msg;
+            return next;
           }
-        });
+        }
+        return prev.some((m) => m._id === msg._id) ? prev : [...prev, msg];
+      });
+      if (msg.sender?._id) setTyping((t) => { const n = { ...t }; delete n[msg.sender._id]; return n; });
+    });
+    socket.on('message-updated', (msg) => {
+      setMessages((prev) => prev.map((m) => (m._id === msg._id ? msg : m)));
+      setPinned((prev) => {
+        const without = prev.filter((m) => m._id !== msg._id);
+        return msg.pinned && !msg.deleted ? [msg, ...without] : without;
+      });
+    });
+    socket.on('message-error', ({ clientId, error }) => {
+      if (clientId) setMessages((prev) => prev.map((m) => (m._id === clientId ? { ...m, pending: false, failed: true, error } : m)));
+      else notify(error);
+    });
+    socket.on('chat-cleared', ({ notice }) => { setMessages(notice ? [notice] : []); setPinned([]); setHasMore(false); });
+    socket.on('typing', ({ user: u, isTyping }) => {
+      setTyping((t) => {
+        const n = { ...t };
+        if (isTyping) n[u._id] = { ...u, at: Date.now() }; else delete n[u._id];
+        return n;
+      });
+    });
+    socket.on('presence', ({ online: list }) => setOnline(new Set(list.map((u) => u._id))));
+    socket.on('ai-thinking', ({ active }) => setAiThinking(active));
+    socket.on('documents-updated', () => {
+      axios.get(`/documents/${projectId}`).then((r) => setDocuments(r.data.documents || [])).catch(() => {});
+    });
+    socket.on('tasks-updated', (evt) => {
+      if (evt.action === 'created') setTasks((prev) => [...evt.tasks.filter((t) => !prev.some((p) => p._id === t._id)), ...prev]);
+      if (evt.action === 'updated') setTasks((prev) => prev.map((t) => (t._id === evt.task._id ? evt.task : t)));
+      if (evt.action === 'deleted') setTasks((prev) => prev.filter((t) => t._id !== evt.taskId));
+    });
+    socket.on('room-updated', () => loadProject());
+    socket.on('room-deleted', () => leaveRoom('This room was deleted by its owner.'));
+    socket.on('removed-from-room', () => leaveRoom('You were removed from that room.'));
 
-        const currentIds = new Set((projectData?.users || []).map((member) => String(member._id)));
-        const availableSearchResults = (res.data.users || []).filter(
-          (member) => !currentIds.has(String(member._id))
-        );
+    return () => socket.disconnect();
+  }, [projectId, user, loadMessages, loadProject, leaveRoom, notify]);
 
-        setAllUsers(availableSearchResults);
-      } catch (err) {
-        console.error('Error searching users:', err);
-        setAllUsers([]);
-      } finally {
-        setIsUsersLoading(false);
-      }
-    }, 300); // Debounce for 300ms
+  // Clear stale typing indicators (e.g. someone closed the tab mid-sentence).
+  useEffect(() => {
+    const t = setInterval(() => setTyping((prev) => {
+      const fresh = Object.fromEntries(Object.entries(prev).filter(([, u]) => Date.now() - u.at < 6000));
+      return Object.keys(fresh).length === Object.keys(prev).length ? prev : fresh;
+    }), 2000);
+    return () => clearInterval(t);
+  }, []);
 
-    return () => {
-      if (searchTimeoutRef.current) {
-        clearTimeout(searchTimeoutRef.current);
-      }
-    };
-  }, [memberSearch, projectData?.users]);
+  // ---------------------------------------------------------------- actions
 
-  const handleSendMessage = (event) => {
-    event.preventDefault();
-    const trimmedMessage = input.trim();
+  const sendMessage = useCallback((text, replyTo) => {
+    const clientId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setMessages((prev) => [...prev, {
+      _id: clientId,
+      type: 'user',
+      pending: true,
+      message: text,
+      sender: { _id: user._id, email: user.email, name: user.name },
+      replyTo: replyTo ? { messageId: replyTo._id, senderLabel: replyTo.type === 'ai' ? 'AI Assistant' : displayName(replyTo.sender), snippet: replyTo.message.slice(0, 140) } : null,
+      reactions: [],
+      timestamp: new Date().toISOString(),
+    }]);
+    socketRef.current?.emit('project-message', { message: text, clientId, replyTo: replyTo?._id });
+  }, [user]);
 
-    if (!trimmedMessage || !user) {
-      return;
+  const call = useCallback(async (fn, fallback) => {
+    try {
+      return await fn();
+    } catch (err) {
+      notify(apiError(err, fallback));
+      return null;
     }
+  }, [notify]);
 
-    const messageData = {
-      message: trimmedMessage,
-      sender: user,
-      timestamp: new Date().toISOString()
-    };
+  const applyMessage = (res) => res && setMessages((prev) => prev.map((m) => (m._id === res.data.message._id ? res.data.message : m)));
+  const onReact = useCallback(async (msg, emoji) => applyMessage(await call(() => axios.post(`/chat/${projectId}/messages/${msg._id}/reactions`, { emoji }), 'Could not react')), [projectId, call]);
+  const onEdit = useCallback(async (msg, text) => applyMessage(await call(() => axios.patch(`/chat/${projectId}/messages/${msg._id}`, { message: text }), 'Could not edit the message')), [projectId, call]);
+  const onDelete = useCallback(async (msg) => {
+    if (!window.confirm('Delete this message for everyone?')) return;
+    applyMessage(await call(() => axios.delete(`/chat/${projectId}/messages/${msg._id}`), 'Could not delete the message'));
+  }, [projectId, call]);
+  const onPin = useCallback(async (msg, value) => {
+    const res = await call(() => axios.put(`/chat/${projectId}/messages/${msg._id}/pin`, { pinned: value }), 'Could not pin the message');
+    if (res) {
+      applyMessage(res);
+      setPinned((prev) => (value ? [res.data.message, ...prev.filter((m) => m._id !== msg._id)] : prev.filter((m) => m._id !== msg._id)));
+    }
+  }, [projectId, call]);
 
-    sendMessage('project-message', messageData);
-    setMessages((prev) => [...prev, messageData]);
-    setInput('');
+  const onRewrite = useCallback(async (text, tone) => {
+    try {
+      const res = await axios.post(`/ai/${projectId}/rewrite`, { text, tone });
+      return res.data.text;
+    } catch (err) {
+      throw new Error(apiError(err, 'AI could not rewrite the message'));
+    }
+  }, [projectId]);
+
+  const jumpTo = useCallback(async (messageId) => {
+    setModal(null);
+    let found = messagesRef.current.some((m) => m._id === messageId);
+    // Load older pages until the message is on screen (bounded).
+    for (let i = 0; !found && i < 10; i += 1) {
+      const skip = messagesRef.current.filter((m) => !m.pending && !m.ephemeral).length;
+      const res = await axios.get(`/chat/${projectId}`, { params: { limit: 200, skip } });
+      const older = res.data.messages || [];
+      if (!older.length) break;
+      setMessages((prev) => [...older.filter((m) => !prev.some((p) => p._id === m._id)), ...prev]);
+      messagesRef.current = [...older, ...messagesRef.current];
+      setHasMore(Boolean(res.data.hasMore));
+      found = older.some((m) => m._id === messageId);
+    }
+    if (!found) { notify('That message is no longer available.'); return; }
+    setPanelOpen(false);
+    setHighlightId(messageId);
+    setTimeout(() => setHighlightId(null), 2500);
+  }, [projectId, notify]);
+
+  const createTask = useCallback(async (input) => {
+    try {
+      const res = await axios.post(`/tasks/${projectId}`, input);
+      setTasks((prev) => [...res.data.tasks.filter((t) => !prev.some((p) => p._id === t._id)), ...prev]);
+    } catch (err) {
+      throw new Error(apiError(err, 'Could not add the task'));
+    }
+  }, [projectId]);
+  const updateTask = useCallback(async (task, patch) => {
+    setTasks((prev) => prev.map((t) => (t._id === task._id ? { ...t, ...patch, assignee: patch.assignee !== undefined ? project.members.find((m) => m._id === patch.assignee) || null : t.assignee } : t)));
+    const res = await call(() => axios.patch(`/tasks/${projectId}/${task._id}`, patch), 'Could not update the task');
+    setTasks((prev) => prev.map((t) => (t._id === task._id ? (res ? res.data.task : task) : t)));
+  }, [projectId, call, project]);
+  const deleteTask = useCallback(async (task) => {
+    const res = await call(() => axios.delete(`/tasks/${projectId}/${task._id}`), 'Could not delete the task');
+    if (res) setTasks((prev) => prev.filter((t) => t._id !== task._id));
+  }, [projectId, call]);
+  const tasksCreated = (created) => {
+    setTasks((prev) => [...created.filter((t) => !prev.some((p) => p._id === t._id)), ...prev]);
+    setTab('tasks');
+    notify(`${created.length} task${created.length === 1 ? '' : 's'} added`);
   };
 
-  const uploadDocument = async (event) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-
+  const uploadDocument = useCallback(async (file) => {
+    const formData = new FormData();
+    formData.append('file', file);
     try {
-      setDocError('');
-      setIsUploading(true);
-      const formData = new FormData();
-      formData.append('file', file);
       const res = await axios.post(`/documents/${projectId}`, formData);
-      setDocuments((prev) => [res.data.document, ...prev.filter((d) => d._id !== res.data.document._id)]);
+      setDocuments((prev) => upsertBy(prev, res.data.document).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)));
     } catch (err) {
-      console.error('Error uploading document:', err);
-      setDocError(err.response?.data?.error || 'Upload failed. Try a smaller PDF, DOCX or text file.');
-    } finally {
-      setIsUploading(false);
+      throw new Error(apiError(err, 'Upload failed. Try a smaller PDF, DOCX or text file.'));
     }
-  };
-
-  const deleteDocument = async (documentId) => {
+  }, [projectId]);
+  const deleteDocument = useCallback(async (doc) => {
     try {
-      setDocError('');
-      setDeletingDocId(documentId);
-      await axios.delete(`/documents/${projectId}/${documentId}`);
-      setDocuments((prev) => prev.filter((d) => d._id !== documentId));
+      await axios.delete(`/documents/${projectId}/${doc._id}`);
+      setDocuments((prev) => prev.filter((d) => d._id !== doc._id));
     } catch (err) {
-      console.error('Error deleting document:', err);
-      setDocError(err.response?.data?.error || 'Could not delete this document.');
-    } finally {
-      setDeletingDocId(null);
+      throw new Error(apiError(err, 'Could not delete this document'));
     }
+  }, [projectId]);
+
+  const changeRole = async (member, role) => {
+    const res = await call(() => axios.patch(`/projects/${projectId}/members/${member._id}`, { role }), 'Could not change the role');
+    if (res) setProject(res.data.project);
+  };
+  const removeMember = async (member) => {
+    if (!window.confirm(`Remove ${displayName(member)} from this room?`)) return;
+    const res = await call(() => axios.delete(`/projects/${projectId}/members/${member._id}`), 'Could not remove this person');
+    if (res?.data.project) setProject(res.data.project);
+  };
+  const leave = async () => {
+    if (!window.confirm('Leave this room? You will need a new invite to come back.')) return;
+    const res = await call(() => axios.delete(`/projects/${projectId}/members/${user._id}`), 'Could not leave the room');
+    if (res) leaveRoom('You left the room.');
   };
 
-  const addUsersToProject = async (event) => {
-    event.preventDefault();
-    if (!projectData?._id || selectedUsers.length === 0) {
-      return;
-    }
+  // ---------------------------------------------------------------- render
 
-    try {
-      setIsSubmittingUsers(true);
-      const res = await axios.put('/projects/add-user', {
-        projectId: projectData._id,
-        users: selectedUsers
-      });
+  const typingUsers = useMemo(() => Object.values(typing).filter((u) => u._id !== user?._id), [typing, user]);
+  const onlineMembers = useMemo(() => (project?.members || []).filter((m) => online.has(m._id)), [project, online]);
+  const openTasks = tasks.filter((t) => t.status !== 'done').length;
 
-      setProjectData(res.data.project);
-      setSelectedUsers([]);
-      setMemberSearch('');
-      setShowAddUsers(false);
-    } catch (err) {
-      console.error('Error adding users:', err);
-      setError(err.response?.data?.error || 'Unable to add collaborators right now.');
-    } finally {
-      setIsSubmittingUsers(false);
-    }
-  };
-
-  const removeUserFromProject = async (userId) => {
-    if (!projectData?._id || !userId) {
-      return;
-    }
-
-    try {
-      setRemovingUserId(userId);
-      const res = await axios.put('/projects/remove-user', {
-        projectId: projectData._id,
-        userId,
-      });
-
-      setProjectData(res.data.project);
-
-      if (String(userId) === String(user?._id)) {
-        navigate('/');
-      }
-    } catch (err) {
-      console.error('Error removing user:', err);
-      setError(err.response?.data?.error || 'Unable to update collaborators.');
-    } finally {
-      setRemovingUserId(null);
-    }
-  };
-
-  if (isProjectLoading) {
+  if (loadError) {
     return (
-      <div className="flex min-h-screen items-center justify-center px-4">
-        <div className="glass-panel rounded-[28px] p-8 text-center">
-          <div className="mx-auto h-12 w-12 animate-spin rounded-full border-4 border-[var(--border-soft)] border-t-[var(--accent)]" />
-          <p className="mt-4 text-sm uppercase tracking-[0.3em] text-[var(--text-muted)]">Loading room</p>
+      <div className="flex min-h-screen items-center justify-center p-6">
+        <div className="glass-panel max-w-md rounded-[28px] p-8 text-center">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--danger-soft)] text-2xl text-[var(--danger-strong)]"><i className="ri-door-closed-line" /></div>
+          <h1 className="mt-4 text-2xl font-bold">Can&apos;t open this room</h1>
+          <p className="mt-2 text-sm text-[var(--text-muted)]">{loadError}. It may have been deleted, or you are no longer a member.</p>
+          <Button className="mt-5" onClick={() => navigate('/')}>Back to dashboard</Button>
         </div>
       </div>
     );
   }
 
-  if (!projectData) {
-    return (
-      <div className="flex min-h-screen items-center justify-center px-4">
-        <div className="glass-panel max-w-md rounded-[30px] p-8 text-center">
-          <h1 className="text-3xl font-bold">Project not found</h1>
-          <p className="mt-3 text-sm leading-7 text-[var(--text-body)]">
-            This room may have been removed or you may no longer have access to it.
-          </p>
-          <button
-            onClick={() => navigate('/')}
-            className="mt-6 rounded-2xl bg-[var(--accent)] px-5 py-3 font-semibold text-white"
-          >
-            Return home
-          </button>
-        </div>
-      </div>
-    );
+  if (!project || !user) {
+    return <div className="flex min-h-screen items-center justify-center"><Spinner className="h-10 w-10 border-4" /></div>;
   }
+
+  const perms = project.permissions;
+  const TABS = [
+    { id: 'members', label: 'People', icon: 'ri-team-line', count: project.members.length },
+    { id: 'tasks', label: 'Tasks', icon: 'ri-checkbox-multiple-line', count: openTasks },
+    { id: 'docs', label: 'Docs', icon: 'ri-folder-2-line', count: documents.length },
+    { id: 'pinned', label: 'Pinned', icon: 'ri-pushpin-2-line', count: pinned.length },
+  ];
 
   return (
-    <div className="min-h-screen px-4 py-6 sm:px-6 lg:px-8">
-      <div className="mx-auto max-w-7xl">
-        <header className="glass-panel rounded-[34px] p-6 sm:p-8">
-          <div className="flex flex-col gap-6 xl:flex-row xl:items-start xl:justify-between">
-            <div className="max-w-3xl">
-              <button
-                onClick={() => navigate('/')}
-                className="inline-flex items-center gap-2 rounded-full border border-[var(--border-soft)] bg-white/70 px-4 py-2 text-sm font-medium text-[var(--text-body)]"
-              >
-                <i className="ri-arrow-left-line" />
-                Back to dashboard
-              </button>
-              <p className="mt-5 text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Project room</p>
-              <h1 className="mt-2 text-4xl font-bold capitalize sm:text-5xl">{projectData.name}</h1>
-              <p className="mt-4 max-w-2xl text-base leading-8 text-[var(--text-body)]">
-                Use this space to coordinate work in real time. Mention <span className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-sm font-semibold text-[var(--accent)]">@ai</span> in any message to bring the assistant into the room. It answers from the documents shared here and shows its sources.
-              </p>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2 xl:min-w-[360px]">
-              <div className="rounded-[26px] border border-[var(--border-soft)] bg-white/72 p-4">
-                <p className="text-sm uppercase tracking-[0.24em] text-[var(--text-muted)]">Collaborators</p>
-                <p className="mt-3 text-3xl font-bold">{projectData.users?.length || 0}</p>
-                <p className="mt-2 text-sm text-[var(--text-muted)]">
-                  Owner: {projectData.createdBy?.email || 'Unknown'}
-                </p>
-              </div>
-              <button
-                onClick={() => {
-                  setError('');
-                  setShowAddUsers(true);
-                }}
-                className="rounded-[26px] bg-[var(--accent)] p-4 text-left text-white transition hover:bg-[var(--accent-strong)]"
-              >
-                <p className="text-sm uppercase tracking-[0.24em] text-white/70">Invite</p>
-                <p className="mt-3 text-xl font-semibold">Add collaborators</p>
-              </button>
-            </div>
+    <div className="flex h-[100dvh] flex-col overflow-hidden">
+      {/* ---------- header ---------- */}
+      <header className="z-20 flex shrink-0 items-center gap-2 border-b border-[var(--border-soft)] bg-[#fffdf8]/90 px-2 py-2.5 sm:gap-3 backdrop-blur sm:px-5">
+        <button type="button" onClick={() => navigate('/')} aria-label="Back to dashboard" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-xl text-[var(--text-body)] hover:bg-black/5">
+          <i className="ri-arrow-left-line" />
+        </button>
+        <div className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-lg font-bold text-white sm:flex">
+          {project.name[0]?.toUpperCase()}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h1 className="truncate text-lg font-bold capitalize sm:text-xl">{project.name}</h1>
+            <span className="hidden sm:inline"><RoleBadge role={project.myRole} small /></span>
           </div>
-        </header>
+          <p className="truncate text-xs text-[var(--text-muted)]">
+            {connected ? (
+              <><span className="mr-1 inline-block h-2 w-2 rounded-full bg-[#2fb36d]" />{onlineMembers.length} online · {project.members.length} members</>
+            ) : (
+              <><span className="mr-1 inline-block h-2 w-2 animate-pulse rounded-full bg-[#d9a13a]" />Reconnecting…</>
+            )}
+            {project.description ? <span className="hidden md:inline"> · {project.description}</span> : null}
+          </p>
+        </div>
 
-        {error ? (
-          <div className="mt-6 rounded-2xl border border-[var(--danger-soft)] bg-[rgba(248,223,219,0.55)] px-4 py-3 text-sm text-[var(--danger-strong)]">
-            {error}
-          </div>
-        ) : null}
+        <div className="hidden -space-x-2 lg:flex">
+          {onlineMembers.slice(0, 5).map((m) => <Avatar key={m._id} user={m} size={30} online />)}
+        </div>
 
-        <main className="mt-6 grid gap-6 xl:grid-cols-[1.45fr_0.8fr]">
-          <section className="glass-panel rounded-[32px] p-5 sm:p-6">
-            <div className="flex items-center justify-between gap-4 border-b border-[var(--border-soft)] pb-4">
-              <div>
-                <p className="text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Live chat</p>
-                <h2 className="mt-2 text-2xl font-bold">Room conversation</h2>
-              </div>
-              <div className="rounded-full bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold uppercase tracking-[0.24em] text-[var(--accent)]">
-                Real time
-              </div>
-            </div>
+        <div className="flex items-center gap-1">
+          {aiEnabled ? (
+            <span className="hidden sm:inline-flex">
+              <Button variant="soft" className="!px-3" onClick={() => setModal({ type: 'catchup' })}>
+                <i className="ri-sparkling-2-line" /><span className="hidden md:inline">Catch me up</span>
+              </Button>
+            </span>
+          ) : null}
+          <button type="button" title="Search messages" aria-label="Search messages" onClick={() => setModal({ type: 'search' })} className="flex h-10 w-10 items-center justify-center rounded-xl text-lg text-[var(--text-body)] hover:bg-black/5">
+            <i className="ri-search-line" />
+          </button>
+          {perms['invite:manage'] ? (
+            <button type="button" title="Invite people" aria-label="Invite people" onClick={() => setModal({ type: 'invite' })} className="hidden h-10 w-10 sm:flex items-center justify-center rounded-xl text-lg text-[var(--text-body)] hover:bg-black/5">
+              <i className="ri-user-add-line" />
+            </button>
+          ) : null}
+          <button type="button" title="Room settings" aria-label="Room settings" onClick={() => setModal({ type: 'settings' })} className="flex h-10 w-10 items-center justify-center rounded-xl text-lg text-[var(--text-body)] hover:bg-black/5">
+            <i className="ri-settings-4-line" />
+          </button>
+          <button type="button" aria-label="Show room panel" onClick={() => setPanelOpen((v) => !v)} className="flex h-10 w-10 items-center justify-center rounded-xl text-lg text-[var(--text-body)] hover:bg-black/5 lg:hidden">
+            <i className={panelOpen ? 'ri-close-line' : 'ri-layout-right-line'} />
+          </button>
+        </div>
+      </header>
 
-            <div className="soft-scrollbar mt-5 h-[480px] overflow-y-auto rounded-[24px] bg-white/60 p-4 sm:p-5">
-              {messages.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center text-center">
-                  <div className="flex h-20 w-20 items-center justify-center rounded-[24px] bg-[var(--accent-soft)] text-[var(--accent)]">
-                    <i className="ri-chat-3-line text-4xl" />
-                  </div>
-                  <h3 className="mt-5 text-2xl font-bold">No messages yet</h3>
-                  <p className="mt-3 max-w-md text-sm leading-7 text-[var(--text-body)]">
-                    Start the conversation with a quick update, or type <span className="font-semibold text-[var(--accent)]">@ai summarize our launch plan</span> to ask the assistant for help.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {messages.map((msg, index) => {
-                    const isMine = String(msg.sender?._id) === String(user?._id);
-                    const isAi = String(msg.sender?._id) === 'ai' || msg.sender?.email === 'AI';
+      {pinned.length ? (
+        <button type="button" onClick={() => jumpTo(pinned[0]._id)} className="flex shrink-0 items-center gap-2 border-b border-[var(--border-soft)] bg-[#fff8e8] px-4 py-1.5 text-left text-xs text-[#7a5410] hover:bg-[#fff2d4] sm:px-6">
+          <i className="ri-pushpin-2-fill" />
+          <span className="font-semibold">Pinned:</span>
+          <span className="truncate">{pinned[0].message}</span>
+          {pinned.length > 1 ? <span className="ml-auto shrink-0 font-semibold">+{pinned.length - 1} more</span> : null}
+        </button>
+      ) : null}
 
-                    return (
-                      <div
-                        key={`${msg.timestamp || 'msg'}-${index}`}
-                        className={`flex ${isAi ? 'justify-center' : isMine ? 'justify-end' : 'justify-start'}`}
-                      >
-                        <div
-                          className={`max-w-[85%] rounded-[24px] px-4 py-3 shadow-sm ${
-                            isAi
-                              ? 'border border-[rgba(31,107,82,0.18)] bg-[var(--accent-soft)]'
-                              : isMine
-                                ? 'bg-[var(--accent)] text-white'
-                                : 'border border-[var(--border-soft)] bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2">
-                            <p className={`text-sm font-semibold ${isMine ? 'text-white' : 'text-[var(--text-strong)]'}`}>
-                              {isAi ? 'AI Assistant' : msg.sender?.email || 'Teammate'}
-                            </p>
-                            <span className={`text-xs ${isMine ? 'text-white/70' : 'text-[var(--text-muted)]'}`}>
-                              {formatTime(msg.timestamp)}
-                            </span>
-                          </div>
-                          <p className={`mt-2 whitespace-pre-wrap break-words text-sm leading-7 ${isMine ? 'text-white' : 'text-[var(--text-body)]'}`}>
-                            {msg.message}
-                          </p>
-                          {isAi && msg.sources?.length ? (
-                            <div className="mt-3 border-t border-[rgba(31,107,82,0.18)] pt-3">
-                              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[var(--accent)]">
-                                <i className="ri-book-open-line mr-1" />
-                                Sources from room documents
-                              </p>
-                              <div className="mt-2 flex flex-wrap gap-2">
-                                {msg.sources.map((source) => (
-                                  <span
-                                    key={`${source.ref}-${source.documentId}-${source.chunkIndex}`}
-                                    title={source.snippet}
-                                    className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border-soft)] bg-white/80 px-3 py-1 text-xs text-[var(--text-body)]"
-                                  >
-                                    <span className="font-semibold text-[var(--accent)]">[{source.ref}]</span>
-                                    <span className="truncate">{source.filename}</span>
-                                    {source.page ? <span className="text-[var(--text-muted)]">p. {source.page}</span> : null}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          ) : null}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  <div ref={messagesEndRef} />
-                </div>
-              )}
-            </div>
-
-            <form onSubmit={handleSendMessage} className="mt-5 flex flex-col gap-3 sm:flex-row">
-              <div className="field-shell flex-1 rounded-[24px] px-4 py-3">
-                <input
-                  type="text"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  placeholder="Share an update or use @ai to ask for help"
-                  className="w-full border-none bg-transparent outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                className="rounded-[24px] bg-[var(--accent)] px-6 py-3 font-semibold text-white transition hover:bg-[var(--accent-strong)]"
-              >
-                Send message
-              </button>
-            </form>
-          </section>
-
-          <aside className="space-y-6">
-            <section className="mesh-card rounded-[32px] border border-[var(--border-soft)] p-6 shadow-[0_18px_40px_rgba(38,48,40,0.08)]">
-              <p className="text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Assistant prompts</p>
-              <h2 className="mt-2 text-2xl font-bold">Quick ideas</h2>
-              <div className="mt-5 space-y-3">
-                {[
-                  '@ai what are the key points in our documents?',
-                  '@ai summarize the discussion so far',
-                  '@ai draft a status update for stakeholders',
-                  '@ai turn these notes into next steps',
-                ].map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => setInput(prompt)}
-                    className="w-full rounded-2xl border border-[var(--border-soft)] bg-white/72 px-4 py-3 text-left text-sm leading-7 text-[var(--text-body)] transition hover:bg-white"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            </section>
-
-            <section className="glass-panel rounded-[32px] p-6">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Knowledge base</p>
-                  <h2 className="mt-2 text-2xl font-bold">Room documents</h2>
-                </div>
-                <span className="rounded-full bg-white/72 px-3 py-2 text-xs font-semibold uppercase tracking-[0.24em] text-[var(--text-muted)]">
-                  {documents.length} files
-                </span>
-              </div>
-              <p className="mt-3 text-sm leading-6 text-[var(--text-body)]">
-                Upload PDFs, Word or text files. <span className="font-semibold text-[var(--accent)]">@ai</span> searches them to answer questions.
-              </p>
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept={ACCEPTED_TYPES}
-                onChange={uploadDocument}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isUploading}
-                className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent)] transition hover:bg-white disabled:cursor-wait disabled:opacity-70"
-              >
-                <i className={isUploading ? 'ri-loader-4-line animate-spin' : 'ri-upload-cloud-2-line'} />
-                {isUploading ? 'Reading and indexing...' : 'Upload document'}
-              </button>
-
-              {docError ? (
-                <p className="mt-3 rounded-2xl bg-[rgba(248,223,219,0.55)] px-3 py-2 text-sm text-[var(--danger-strong)]">{docError}</p>
-              ) : null}
-
-              <div className="mt-4 space-y-3">
-                {documents.length === 0 ? (
-                  <div className="rounded-2xl border border-[var(--border-soft)] bg-white/70 px-4 py-5 text-center text-sm text-[var(--text-muted)]">
-                    No documents yet.
-                  </div>
-                ) : documents.map((doc) => (
-                  <div key={doc._id} className="flex items-center gap-3 rounded-[24px] border border-[var(--border-soft)] bg-white/68 p-3">
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-xl text-[var(--accent)]">
-                      <i className={fileIcon(doc.filename)} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-semibold text-[var(--text-strong)]" title={doc.filename}>{doc.filename}</p>
-                      <p className="text-xs text-[var(--text-muted)]">
-                        {doc.pageCount ? `${doc.pageCount} pages · ` : ''}{doc.chunkCount} sections · {formatSize(doc.size)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => deleteDocument(doc._id)}
-                      disabled={deletingDocId === doc._id}
-                      title="Delete document"
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[rgba(141,59,44,0.18)] bg-[rgba(248,223,219,0.42)] text-[var(--danger-strong)] disabled:opacity-60"
-                    >
-                      <i className={deletingDocId === doc._id ? 'ri-loader-4-line animate-spin' : 'ri-delete-bin-6-line'} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <section className="glass-panel rounded-[32px] p-6">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Members</p>
-                  <h2 className="mt-2 text-2xl font-bold">Collaborators</h2>
-                </div>
-                <span className="rounded-full bg-white/72 px-3 py-2 text-xs font-semibold uppercase tracking-[0.24em] text-[var(--text-muted)]">
-                  {projectData.users?.length || 0} total
-                </span>
-              </div>
-
-              <div className="mt-5 space-y-3">
-                {(projectData.users || []).map((member) => {
-                  const isSelf = String(member._id) === String(user?._id);
-                  const isRemoving = String(removingUserId) === String(member._id);
-                  const isOwner = String(member._id) === String(projectData.createdBy?._id);
-
-                  return (
-                    <div key={member._id} className="flex items-center gap-3 rounded-[24px] border border-[var(--border-soft)] bg-white/68 p-3">
-                      <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] font-semibold text-[var(--accent)]">
-                        {member.email?.[0]?.toUpperCase() || '?'}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate font-semibold text-[var(--text-strong)]">{member.email}</p>
-                        <p className="text-sm text-[var(--text-muted)]">
-                          {isSelf ? 'You' : isOwner ? 'Project owner' : 'Collaborator'}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => removeUserFromProject(member._id)}
-                        disabled={isRemoving}
-                        className="rounded-2xl border border-[rgba(141,59,44,0.18)] bg-[rgba(248,223,219,0.42)] px-4 py-2 text-sm font-semibold text-[var(--danger-strong)] disabled:opacity-60"
-                      >
-                        {isRemoving ? 'Updating...' : isSelf ? 'Leave' : 'Remove'}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          </aside>
+      {/* ---------- body ---------- */}
+      <div className="relative flex min-h-0 flex-1">
+        <main className="flex min-w-0 flex-1 flex-col bg-[#fffdf8]/60">
+          <ChatPanel
+            messages={messages}
+            me={user}
+            members={project.members}
+            permissions={perms}
+            online={online}
+            hasMore={hasMore}
+            loadingOlder={loadingOlder}
+            onLoadOlder={loadOlder}
+            typingUsers={typingUsers}
+            aiThinking={aiThinking}
+            aiEnabled={aiEnabled}
+            highlightId={highlightId}
+            onSend={sendMessage}
+            onTyping={(v) => socketRef.current?.emit('typing', { isTyping: v })}
+            onReact={onReact}
+            onEdit={onEdit}
+            onDelete={onDelete}
+            onPin={onPin}
+            onMakeTask={(msg) => setModal({ type: 'msgtask', data: msg })}
+            onRewrite={onRewrite}
+            onJumpTo={jumpTo}
+            composerRef={composerRef}
+          />
         </main>
+
+        {panelOpen ? <div className="absolute inset-0 z-20 bg-black/20 lg:hidden" onClick={() => setPanelOpen(false)} /> : null}
+        <aside className={`absolute inset-y-0 right-0 z-30 flex w-[min(400px,92vw)] flex-col border-l border-[var(--border-soft)] bg-[#faf7f0] shadow-2xl transition-transform lg:static lg:w-[380px] lg:translate-x-0 lg:shadow-none ${panelOpen ? 'translate-x-0' : 'translate-x-full'}`}>
+          <nav className="flex shrink-0 gap-1 border-b border-[var(--border-soft)] p-2" aria-label="Room panels">
+            {TABS.map((t) => (
+              <button key={t.id} type="button" onClick={() => setTab(t.id)} aria-current={tab === t.id}
+                className={`flex flex-1 flex-col items-center gap-0.5 rounded-xl px-1 py-2 text-xs font-semibold transition ${tab === t.id ? 'bg-white text-[var(--accent-strong)] shadow-sm' : 'text-[var(--text-muted)] hover:bg-white/60'}`}>
+                <span className="relative text-lg">
+                  <i className={t.icon} />
+                  {t.count ? <span className="absolute -right-3 -top-1 rounded-full bg-[var(--accent)] px-1.5 text-[10px] leading-4 text-white">{t.count}</span> : null}
+                </span>
+                {t.label}
+              </button>
+            ))}
+          </nav>
+          <div className="soft-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
+            {tab === 'members' ? (
+              <MembersPanel project={project} me={user} online={online}
+                onAdd={() => setModal({ type: 'add' })}
+                onInvite={() => setModal({ type: 'invite' })}
+                onChangeRole={changeRole}
+                onRemove={removeMember}
+                onLeave={leave}
+                onMention={perms['chat:send'] ? (m) => { composerRef.current?.prefill(`@${m.email.split('@')[0]} `); setPanelOpen(false); } : null} />
+            ) : tab === 'tasks' ? (
+              <TasksPanel tasks={tasks} members={project.members} me={user} permissions={perms} aiEnabled={aiEnabled}
+                onCreate={createTask} onUpdate={updateTask} onDelete={deleteTask} onExtract={() => setModal({ type: 'extract' })} />
+            ) : tab === 'docs' ? (
+              <DocumentsPanel documents={documents} me={user} permissions={perms} onUpload={uploadDocument} onDelete={deleteDocument}
+                onAsk={(doc) => { composerRef.current?.prefill(`@ai what are the key points in ${doc.filename}?`); setPanelOpen(false); }} />
+            ) : (
+              <PinnedPanel pinned={pinned} members={project.members} me={user} permissions={perms}
+                onJump={(m) => jumpTo(m._id)} onUnpin={(m) => onPin(m, false)} />
+            )}
+          </div>
+        </aside>
       </div>
 
-      {showAddUsers ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(30,43,35,0.28)] px-4">
-          <div className="glass-panel w-full max-w-xl rounded-[30px] p-6 sm:p-8">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Invite teammates</p>
-                <h3 className="mt-2 text-3xl font-bold">Add collaborators</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowAddUsers(false)}
-                className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-soft)] bg-white/70"
-              >
-                <i className="ri-close-line text-xl" />
-              </button>
-            </div>
+      {/* ---------- modals ---------- */}
+      {modal?.type === 'add' ? <AddMembersModal project={project} onClose={() => setModal(null)} onAdded={(p) => { setProject(p); notify('People added'); }} /> : null}
+      {modal?.type === 'invite' ? <InviteModal project={project} onClose={() => setModal(null)} onUpdated={setProject} /> : null}
+      {modal?.type === 'settings' ? (
+        <SettingsModal project={project} me={user} onClose={() => setModal(null)} onUpdated={setProject}
+          onDeleted={() => leaveRoom('Room deleted.')} onLeft={() => leaveRoom('You left the room.')}
+          onCleared={() => { setModal(null); notify('Chat cleared'); }} />
+      ) : null}
+      {modal?.type === 'catchup' ? <CatchUpModal projectId={projectId} onClose={() => setModal(null)} /> : null}
+      {modal?.type === 'extract' ? <ExtractTasksModal project={project} onClose={() => setModal(null)} onCreated={tasksCreated} /> : null}
+      {modal?.type === 'msgtask' ? <MessageTaskModal project={project} message={modal.data} onClose={() => setModal(null)} onCreated={tasksCreated} /> : null}
+      {modal?.type === 'search' ? <SearchModal project={project} me={user} onClose={() => setModal(null)} onJump={(m) => jumpTo(m._id)} /> : null}
 
-            <form onSubmit={addUsersToProject} className="mt-8">
-              <div className="field-shell mb-4 flex items-center gap-3 rounded-[24px] px-4 py-3">
-                <i className="ri-search-line text-lg text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={memberSearch}
-                  onChange={(e) => setMemberSearch(e.target.value)}
-                  placeholder="Search teammates by email"
-                  className="w-full border-none bg-transparent outline-none"
-                />
-              </div>
-
-              {selectedUsers.length > 0 ? (
-                <div className="mb-4 flex flex-wrap gap-2">
-                  {selectedUsers.map((selectedUserId) => {
-                    const member = allUsers.find((userEntry) => userEntry._id === selectedUserId);
-                    return (
-                      <button
-                        key={selectedUserId}
-                        type="button"
-                        onClick={() => setSelectedUsers((prev) => prev.filter((id) => id !== selectedUserId))}
-                        className="rounded-full bg-[var(--accent-soft)] px-3 py-2 text-sm font-medium text-[var(--accent)]"
-                      >
-                        {member?.email || 'Selected'} <span className="ml-1">x</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              <div className="soft-scrollbar max-h-80 space-y-3 overflow-y-auto pr-1">
-                {memberSearch.trim() === '' ? (
-                  <div className="rounded-2xl border border-[var(--border-soft)] bg-white/70 px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-                    Start typing an email to search for collaborators.
-                  </div>
-                ) : isUsersLoading ? (
-                  <div className="rounded-2xl border border-[var(--border-soft)] bg-white/70 px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-                    Searching collaborators...
-                  </div>
-                ) : allUsers.length === 0 ? (
-                  <div className="rounded-2xl border border-[var(--border-soft)] bg-white/70 px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-                    No collaborators found matching "{memberSearch}".
-                  </div>
-                ) : allUsers.map((member) => (
-                  <label
-                    key={member._id}
-                    className="flex cursor-pointer items-center gap-4 rounded-[24px] border border-[var(--border-soft)] bg-white/72 p-4"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedUsers.includes(member._id)}
-                      onChange={(e) => {
-                        if (e.target.checked) {
-                          setSelectedUsers((prev) => [...prev, member._id]);
-                        } else {
-                          setSelectedUsers((prev) => prev.filter((id) => id !== member._id));
-                        }
-                      }}
-                      className="h-4 w-4 accent-[var(--accent)]"
-                    />
-                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] font-semibold text-[var(--accent)]">
-                      {member.email?.[0]?.toUpperCase() || '?'}
-                    </div>
-                    <div>
-                      <p className="font-semibold text-[var(--text-strong)]">{member.email}</p>
-                      <p className="text-sm text-[var(--text-muted)]">Workspace member</p>
-                    </div>
-                  </label>
-                ))}
-              </div>
-
-              <div className="mt-8 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-                <button
-                  type="button"
-                  onClick={() => setShowAddUsers(false)}
-                  className="rounded-2xl border border-[var(--border-soft)] bg-white/70 px-5 py-3 font-semibold text-[var(--text-strong)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmittingUsers || selectedUsers.length === 0}
-                  className="rounded-2xl bg-[var(--accent)] px-5 py-3 font-semibold text-white transition hover:bg-[var(--accent-strong)] disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {isSubmittingUsers ? 'Adding collaborators...' : 'Add selected users'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {toast ? (
+        <div role="status" className="fixed bottom-24 left-1/2 z-[60] -translate-x-1/2 rounded-full bg-[#1e2b23] px-4 py-2 text-sm text-white shadow-xl">{toast}</div>
       ) : null}
     </div>
   );
