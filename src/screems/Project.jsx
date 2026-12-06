@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import axios from '../config/axios.js';
 import { initializeSocket, receiveMessage, sendMessage } from '../config/socket.js';
@@ -20,6 +20,22 @@ const formatTime = (value) => {
   });
 };
 
+const ACCEPTED_TYPES = '.pdf,.docx,.txt,.md,.csv,.json';
+
+const formatSize = (bytes = 0) => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+const fileIcon = (name = '') => {
+  const ext = name.split('.').pop()?.toLowerCase();
+  if (ext === 'pdf') return 'ri-file-pdf-2-line';
+  if (ext === 'docx') return 'ri-file-word-2-line';
+  if (ext === 'csv') return 'ri-file-excel-2-line';
+  return 'ri-file-text-line';
+};
+
 const Project = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -37,8 +53,13 @@ const Project = () => {
   const [isSubmittingUsers, setIsSubmittingUsers] = useState(false);
   const [removingUserId, setRemovingUserId] = useState(null);
   const [error, setError] = useState('');
+  const [documents, setDocuments] = useState([]);
+  const [isUploading, setIsUploading] = useState(false);
+  const [deletingDocId, setDeletingDocId] = useState(null);
+  const [docError, setDocError] = useState('');
   const searchTimeoutRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -89,6 +110,20 @@ const Project = () => {
     loadChatMessages();
   }, [projectId]);
 
+  const loadDocuments = useCallback(async () => {
+    if (!projectId) return;
+    try {
+      const res = await axios.get(`/documents/${projectId}`);
+      setDocuments(res.data.documents || []);
+    } catch (err) {
+      console.error('Error loading documents:', err);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    loadDocuments();
+  }, [loadDocuments]);
+
   useEffect(() => {
     if (!projectId || !user) {
       return undefined;
@@ -98,12 +133,17 @@ const Project = () => {
     const removeListener = receiveMessage('project-message', (data) => {
       setMessages((prev) => [...prev, data]);
     });
+    // Another member uploaded or removed a file
+    const removeDocListener = receiveMessage('documents-updated', () => {
+      loadDocuments();
+    });
 
     return () => {
       removeListener();
+      removeDocListener();
       socket.disconnect();
     };
-  }, [projectId, user]);
+  }, [projectId, user, loadDocuments]);
 
   // Search for users when member search input changes
   useEffect(() => {
@@ -168,6 +208,40 @@ const Project = () => {
     sendMessage('project-message', messageData);
     setMessages((prev) => [...prev, messageData]);
     setInput('');
+  };
+
+  const uploadDocument = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    try {
+      setDocError('');
+      setIsUploading(true);
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await axios.post(`/documents/${projectId}`, formData);
+      setDocuments((prev) => [res.data.document, ...prev.filter((d) => d._id !== res.data.document._id)]);
+    } catch (err) {
+      console.error('Error uploading document:', err);
+      setDocError(err.response?.data?.error || 'Upload failed. Try a smaller PDF, DOCX or text file.');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const deleteDocument = async (documentId) => {
+    try {
+      setDocError('');
+      setDeletingDocId(documentId);
+      await axios.delete(`/documents/${projectId}/${documentId}`);
+      setDocuments((prev) => prev.filter((d) => d._id !== documentId));
+    } catch (err) {
+      console.error('Error deleting document:', err);
+      setDocError(err.response?.data?.error || 'Could not delete this document.');
+    } finally {
+      setDeletingDocId(null);
+    }
   };
 
   const addUsersToProject = async (event) => {
@@ -266,7 +340,7 @@ const Project = () => {
               <p className="mt-5 text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Project room</p>
               <h1 className="mt-2 text-4xl font-bold capitalize sm:text-5xl">{projectData.name}</h1>
               <p className="mt-4 max-w-2xl text-base leading-8 text-[var(--text-body)]">
-                Use this space to coordinate work in real time. Mention <span className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-sm font-semibold text-[var(--accent)]">@ai</span> in any message to bring the assistant into the room.
+                Use this space to coordinate work in real time. Mention <span className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-sm font-semibold text-[var(--accent)]">@ai</span> in any message to bring the assistant into the room. It answers from the documents shared here and shows its sources.
               </p>
             </div>
 
@@ -352,6 +426,27 @@ const Project = () => {
                           <p className={`mt-2 whitespace-pre-wrap break-words text-sm leading-7 ${isMine ? 'text-white' : 'text-[var(--text-body)]'}`}>
                             {msg.message}
                           </p>
+                          {isAi && msg.sources?.length ? (
+                            <div className="mt-3 border-t border-[rgba(31,107,82,0.18)] pt-3">
+                              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[var(--accent)]">
+                                <i className="ri-book-open-line mr-1" />
+                                Sources from room documents
+                              </p>
+                              <div className="mt-2 flex flex-wrap gap-2">
+                                {msg.sources.map((source) => (
+                                  <span
+                                    key={`${source.ref}-${source.documentId}-${source.chunkIndex}`}
+                                    title={source.snippet}
+                                    className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border-soft)] bg-white/80 px-3 py-1 text-xs text-[var(--text-body)]"
+                                  >
+                                    <span className="font-semibold text-[var(--accent)]">[{source.ref}]</span>
+                                    <span className="truncate">{source.filename}</span>
+                                    {source.page ? <span className="text-[var(--text-muted)]">p. {source.page}</span> : null}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          ) : null}
                         </div>
                       </div>
                     );
@@ -386,6 +481,7 @@ const Project = () => {
               <h2 className="mt-2 text-2xl font-bold">Quick ideas</h2>
               <div className="mt-5 space-y-3">
                 {[
+                  '@ai what are the key points in our documents?',
                   '@ai summarize the discussion so far',
                   '@ai draft a status update for stakeholders',
                   '@ai turn these notes into next steps',
@@ -398,6 +494,71 @@ const Project = () => {
                   >
                     {prompt}
                   </button>
+                ))}
+              </div>
+            </section>
+
+            <section className="glass-panel rounded-[32px] p-6">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm uppercase tracking-[0.28em] text-[var(--text-muted)]">Knowledge base</p>
+                  <h2 className="mt-2 text-2xl font-bold">Room documents</h2>
+                </div>
+                <span className="rounded-full bg-white/72 px-3 py-2 text-xs font-semibold uppercase tracking-[0.24em] text-[var(--text-muted)]">
+                  {documents.length} files
+                </span>
+              </div>
+              <p className="mt-3 text-sm leading-6 text-[var(--text-body)]">
+                Upload PDFs, Word or text files. <span className="font-semibold text-[var(--accent)]">@ai</span> searches them to answer questions.
+              </p>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={ACCEPTED_TYPES}
+                onChange={uploadDocument}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isUploading}
+                className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] px-4 py-3 text-sm font-semibold text-[var(--accent)] transition hover:bg-white disabled:cursor-wait disabled:opacity-70"
+              >
+                <i className={isUploading ? 'ri-loader-4-line animate-spin' : 'ri-upload-cloud-2-line'} />
+                {isUploading ? 'Reading and indexing...' : 'Upload document'}
+              </button>
+
+              {docError ? (
+                <p className="mt-3 rounded-2xl bg-[rgba(248,223,219,0.55)] px-3 py-2 text-sm text-[var(--danger-strong)]">{docError}</p>
+              ) : null}
+
+              <div className="mt-4 space-y-3">
+                {documents.length === 0 ? (
+                  <div className="rounded-2xl border border-[var(--border-soft)] bg-white/70 px-4 py-5 text-center text-sm text-[var(--text-muted)]">
+                    No documents yet.
+                  </div>
+                ) : documents.map((doc) => (
+                  <div key={doc._id} className="flex items-center gap-3 rounded-[24px] border border-[var(--border-soft)] bg-white/68 p-3">
+                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-xl text-[var(--accent)]">
+                      <i className={fileIcon(doc.filename)} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-semibold text-[var(--text-strong)]" title={doc.filename}>{doc.filename}</p>
+                      <p className="text-xs text-[var(--text-muted)]">
+                        {doc.pageCount ? `${doc.pageCount} pages · ` : ''}{doc.chunkCount} sections · {formatSize(doc.size)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => deleteDocument(doc._id)}
+                      disabled={deletingDocId === doc._id}
+                      title="Delete document"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[rgba(141,59,44,0.18)] bg-[rgba(248,223,219,0.42)] text-[var(--danger-strong)] disabled:opacity-60"
+                    >
+                      <i className={deletingDocId === doc._id ? 'ri-loader-4-line animate-spin' : 'ri-delete-bin-6-line'} />
+                    </button>
+                  </div>
                 ))}
               </div>
             </section>
